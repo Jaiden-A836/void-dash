@@ -1,6 +1,8 @@
 mod art;
 mod audio;
 mod foes;
+#[cfg(test)]
+mod tests;
 mod vfx;
 
 use art::*;

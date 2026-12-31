@@ -8,7 +8,7 @@ cargo test --locked
 cargo run --release --locked
 ```
 
-The repository tracks Cargo.lock to pin dependency versions. The test target currently contains zero automated tests. Use the playtest below to check gameplay.
+The repository tracks Cargo.lock to pin dependency versions. Run `cargo test --locked` to check platform collisions, boss rotation, damage, and retries without opening a window. The [gameplay tests](../src/tests.rs) use silent audio. Use the playtest below to check input, graphics, and sound.
 
 ## Following a frame
 
