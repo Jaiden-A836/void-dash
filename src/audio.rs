@@ -11,7 +11,9 @@ pub const S_HURT: usize = 5;
 pub const S_OVER: usize = 6;
 pub const S_UPGRADE: usize = 7;
 pub const S_SHOOT: usize = 8;
-pub const S_CHIME: usize = 9; // 6 pitches: 9..=14
+pub const S_RAIL: usize = 9;
+pub const S_SCATTER: usize = 10;
+pub const S_CHIME: usize = 11; // 6 pitches: 11..=16
 
 fn wav(samples: &[f32]) -> Vec<u8> {
     let sr = 22050u32;
@@ -84,6 +86,13 @@ impl Audio {
                 (2.0 * PI * f * t).sin() * (1.0 - p)
             }),
             synth(0.15, |t, p| square(1.0, t) * 0.0 + chirp(500.0, 150.0, 0.15, t) * (1.0 - p)),
+            synth(0.32, |t, p| {
+                (chirp(2100.0, 110.0, 0.32, t) * 0.6 + noise() * 0.25) * (1.0 - p).powi(2)
+            }),
+            synth(0.28, |t, p| {
+                noise() * 0.85 * (1.0 - p).powi(6)
+                    + chirp(155.0, 35.0, 0.28, t) * 0.85 * (1.0 - p).powi(2)
+            }),
         ];
         for r in [1.0f32, 1.125, 1.25, 1.5, 1.667, 2.0] {
             let f = 520.0 * r;

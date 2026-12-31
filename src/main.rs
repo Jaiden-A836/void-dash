@@ -1,6 +1,11 @@
 mod art;
 mod audio;
 mod foes;
+mod progression;
+mod weapons;
+
+use progression::{Build, Upgrade, Upgrade::*};
+use weapons::{Arsenal, Weapon, WEAPONS};
 #[cfg(test)]
 mod tests;
 mod vfx;
@@ -28,27 +33,33 @@ const PLATS: [(f32, f32, f32); 7] = [
 const PW: f32 = 28.0;
 const PH: f32 = 44.0;
 
-const UPGRADES: [(&str, &str); 16] = [
-    ("LONG DASH", "+25% dash distance"),
-    ("QUICK DASH", "-20% dash cooldown"),
-    ("SHRAPNEL", "kills burst into bone shards"),
-    ("VAMPIRIC", "dash-kills heal you"),
-    ("HEAVY HITS", "more damage and knockback"),
-    ("CHAIN CLEAVE", "wider, longer slash"),
-    ("BLOODRUSH", "kills refund dash cooldown"),
-    ("TOUGH", "+25 max HP and heal 25"),
-    ("STORM BLADE", "slashes arc lightning to more foes"),
-    ("DASH NOVA", "dashes end in a shockwave"),
-    ("BLADE ORBIT", "+2 spinning blades guard you"),
-    ("VOLATILE", "kills explode and chain"),
-    ("WINGS", "+1 extra jump"),
-    ("EXECUTIONER", "slashes can crit for triple"),
-    ("ADRENALINE", "faster moves and slashes"),
-    ("VOID HUNGER", "burst charges 50% faster"),
-];
-
 fn col(r: u8, g: u8, b: u8) -> Color {
     Color::from_rgba(r, g, b, 255)
+}
+
+// Keep glyphs in a bounded set of sizes. Growing Macroquad's font atlas
+// during a frame deletes the texture referenced by earlier queued text.
+const FONT_SIZES: [u16; 5] = [18, 24, 32, 48, 96];
+
+fn text_scale(size: f32) -> (u16, f32) {
+    let base = FONT_SIZES
+        .into_iter()
+        .find(|&n| n as f32 >= size)
+        .unwrap_or(FONT_SIZES[FONT_SIZES.len() - 1]);
+    (base, size / base as f32)
+}
+
+fn label_size(text: &str, size: f32) -> macroquad::text::TextDimensions {
+    let (font_size, scale) = text_scale(size);
+    measure_text(text, None, font_size, scale)
+}
+
+fn label_text(text: impl AsRef<str>, x: f32, y: f32, size: f32, color: Color) {
+    let (font_size, font_scale) = text_scale(size);
+    draw_text_ex(
+        text.as_ref(), x, y,
+        TextParams { font_size, font_scale, color, ..Default::default() },
+    );
 }
 
 fn mouse_v() -> Vec2 {
@@ -69,8 +80,8 @@ fn approach(v: f32, target: f32, step: f32) -> f32 {
 }
 
 fn center_text(text: &str, y: f32, size: f32, color: Color) {
-    let d = measure_text(text, None, size as u16, 1.0);
-    draw_text(text, (W - d.width) / 2.0, y, size, color);
+    let d = label_size(text, size);
+    label_text(text, (W - d.width) / 2.0, y, size, color);
 }
 
 /// Lands a body on the floor or a one-way platform. Returns true when grounded.
@@ -134,6 +145,7 @@ struct Enemy {
     aux: f32,
     t: f32,
     on_ground: bool,
+    elite: bool,
     last_dash: u32,
     dead: bool,
     wmax: f32,
@@ -142,6 +154,7 @@ struct Enemy {
     phase: u8,
     n: u32,
     stun: f32,
+    marked: f32,
     face: f32,
     tx: f32,
     orb_cd: f32,
@@ -167,7 +180,7 @@ struct Player {
     dash_dir: Vec2,
     dash_cd: f32,
     dash_id: u32,
-    atk_cd: f32,
+    attack_buffer: f32,
     slash_t: f32,
     slash_dir: Vec2,
     invuln: f32,
@@ -175,8 +188,6 @@ struct Player {
     face: f32,
     trail: Vec<(Vec2, f32)>,
     dust_t: f32,
-    chain: u8,
-    chain_t: f32,
 }
 
 impl Player {
@@ -260,6 +271,7 @@ struct Orb {
 struct Game {
     state: State,
     paused: bool,
+    quit: bool,
     p: Player,
     enemies: Vec<Enemy>,
     particles: Vec<Particle>,
@@ -288,8 +300,10 @@ struct Game {
     hitstop: f32,
     shake: f32,
     flash: Color,
-    ups: [u32; 16],
-    choices: [usize; 3],
+    view_shift: Vec2,
+    build: Build,
+    arsenal: Arsenal,
+    choices: [Upgrade; 3],
     cam_x: f32,
     time: f32,
     audio: Audio,
@@ -307,7 +321,7 @@ fn new_player() -> Player {
         dash_dir: vec2(1.0, 0.0),
         dash_cd: 0.0,
         dash_id: 0,
-        atk_cd: 0.0,
+        attack_buffer: 0.0,
         slash_t: 0.0,
         slash_dir: vec2(1.0, 0.0),
         invuln: 0.0,
@@ -315,8 +329,6 @@ fn new_player() -> Player {
         face: 1.0,
         trail: Vec::new(),
         dust_t: 0.0,
-        chain: 0,
-        chain_t: 0.0,
     }
 }
 
@@ -325,6 +337,7 @@ impl Game {
         Game {
             state: State::Title,
             paused: false,
+            quit: false,
             p: new_player(),
             enemies: vec![],
             particles: vec![],
@@ -352,9 +365,11 @@ impl Game {
             multi_n: 0,
             hitstop: 0.0,
             shake: 0.0,
+            view_shift: Vec2::ZERO,
             flash: Color::new(1.0, 1.0, 1.0, 0.0),
-            ups: [0; 16],
-            choices: [0, 1, 2],
+            build: Build::default(),
+            arsenal: Arsenal::default(),
+            choices: [LongDash, QuickDash, Shrapnel],
             cam_x: ARENA / 2.0 - W / 2.0,
             time: 0.0,
             audio,
@@ -362,10 +377,14 @@ impl Game {
     }
 
     fn reset(&mut self) {
-        let audio = std::mem::take(&mut self.audio);
-        *self = Game::new(audio);
+        self.clear_run();
         self.state = State::Play;
         self.start_wave();
+    }
+
+    fn clear_run(&mut self) {
+        let audio = std::mem::take(&mut self.audio);
+        *self = Game::new(audio);
     }
 
     fn popup(&mut self, pos: Vec2, text: String, color: Color, size: f32) {
@@ -380,9 +399,14 @@ impl Game {
         self.combo >= 12
     }
 
+    fn screen_to_world(&self, screen: Vec2) -> Vec2 {
+        let center = vec2(W, H) * 0.5;
+        center + (screen - center) / (1.0 + self.punch)
+            + vec2(self.cam_x, 0.0) - self.view_shift
+    }
+
     fn aim(&self) -> (Vec2, Vec2) {
-        let m = mouse_v();
-        let world = vec2(m.x + self.cam_x, m.y);
+        let world = self.screen_to_world(mouse_v());
         (world, (world - self.p.center()).normalize_or_zero())
     }
 
@@ -391,7 +415,7 @@ impl Game {
     fn gore(&mut self, pos: Vec2, dir: Vec2, count: usize, spread: f32, speed: f32, gibs: usize) {
         let base = if dir == Vec2::ZERO { 0.0 } else { dir.y.atan2(dir.x) };
         for _ in 0..count {
-            let a = if dir == Vec2::ZERO { rnd(0.0, 6.283) } else { base + rnd(-spread, spread) };
+            let a = if dir == Vec2::ZERO { rnd(0.0, std::f32::consts::TAU) } else { base + rnd(-spread, spread) };
             let s = rnd(speed * 0.3, speed);
             let life = rnd(0.6, 1.6);
             self.particles.push(Particle {
@@ -408,7 +432,7 @@ impl Game {
             });
         }
         for _ in 0..gibs {
-            let a = if dir == Vec2::ZERO { rnd(0.0, 6.283) } else { base + rnd(-spread, spread) };
+            let a = if dir == Vec2::ZERO { rnd(0.0, std::f32::consts::TAU) } else { base + rnd(-spread, spread) };
             let s = rnd(speed * 0.2, speed * 0.7);
             let life = rnd(1.5, 3.0);
             self.particles.push(Particle {
@@ -437,7 +461,7 @@ impl Game {
     fn streaks(&mut self, pos: Vec2, dir: Vec2, spread: f32, n: usize, speed: f32, color: Color) {
         let base = if dir == Vec2::ZERO { 0.0 } else { dir.y.atan2(dir.x) };
         for _ in 0..n {
-            let a = if dir == Vec2::ZERO { rnd(0.0, 6.283) } else { base + rnd(-spread, spread) };
+            let a = if dir == Vec2::ZERO { rnd(0.0, std::f32::consts::TAU) } else { base + rnd(-spread, spread) };
             let s = rnd(speed * 0.35, speed);
             let life = rnd(0.18, 0.42);
             self.part(pos, vec2(a.cos(), a.sin()) * s, life, rnd(1.5, 3.0), color, 1, false, 3.5);
@@ -455,7 +479,7 @@ impl Game {
 
     fn embers(&mut self, pos: Vec2, color: Color, n: usize) {
         for _ in 0..n {
-            let a = rnd(0.0, 6.283);
+            let a = rnd(0.0, std::f32::consts::TAU);
             let v = vec2(a.cos(), a.sin()) * rnd(30.0, 220.0) + vec2(0.0, -60.0);
             self.part(pos, v, rnd(0.5, 1.3), rnd(1.8, 3.6), color, 3, false, 1.8);
         }
@@ -495,7 +519,7 @@ impl Game {
         if self.p.invuln > 0.0 || self.p.dash_t > 0.0 || self.p.hp <= 0.0 {
             return;
         }
-        self.p.hp -= dmg;
+        self.p.hp -= dmg * (1.0 - 0.08 * self.rank(Plating) as f32);
         self.p.invuln = 0.9;
         let d = if self.p.pos.x >= from_x { 1.0 } else { -1.0 };
         self.p.vel = vec2(d * 380.0, -320.0);
@@ -514,7 +538,7 @@ impl Game {
         self.audio.play(S_HURT, 0.8);
         if self.p.hp <= 0.0 {
             self.p.hp = 0.0;
-            self.gore(c, Vec2::ZERO, 90, 3.14, 700.0, 14);
+            self.gore(c, Vec2::ZERO, 90, std::f32::consts::PI, 700.0, 14);
             self.add_shake(30.0);
             self.hitstop = 0.25;
             self.audio.play(S_OVER, 1.0);
@@ -530,8 +554,10 @@ impl Game {
         if self.enemies[i].dead {
             return;
         }
-        let heavy = 1.0 + 0.3 * self.ups[4] as f32;
-        let dmg = dmg * heavy;
+        let heavy = 1.0 + 0.3 * self.rank(Heavy) as f32;
+        let combo_bonus = 0.04 * self.rank(Overdrive) as f32 * (self.combo.min(25) / 5) as f32;
+        let boss_bonus = if self.enemies[i].kind.is_boss() { 0.15 * self.rank(Eclipse) as f32 } else { 0.0 };
+        let dmg = dmg * heavy * (1.0 + combo_bonus + boss_bonus);
         let kb = kb * heavy;
         let mut broke = false;
         let (pos, killed, kind) = {
@@ -564,7 +590,7 @@ impl Game {
         let ang = dir.y.atan2(dir.x);
         let big = from_dash || kind.is_boss();
         if !quiet {
-            let cut = if from_dash { ang + 1.5708 } else { ang + rnd(0.7, 1.3) * if rnd(0.0, 1.0) < 0.5 { 1.0 } else { -1.0 } };
+            let cut = if from_dash { ang + std::f32::consts::FRAC_PI_2 } else { ang + rnd(0.7, 1.3) * if rnd(0.0, 1.0) < 0.5 { 1.0 } else { -1.0 } };
             self.fxs.push(Fx::slice(pos, cut, if from_dash { 150.0 } else { 105.0 }, if from_dash { 16.0 } else { 11.0 }, 0.17, WHITE));
         }
         self.fxs.push(Fx::glow(pos, 8.0, if big { 52.0 } else { 36.0 }, 0.14, ec));
@@ -595,6 +621,11 @@ impl Game {
         let foot = self.enemies[i].pos;
         let base = kind.score();
         self.combo += 1;
+        self.reward_kill(kind);
+        if self.enemies[i].elite {
+            self.build.shards += 3;
+            self.popup(pos - vec2(0.0, 54.0), "ELITE +3 SHARDS".into(), col(255, 185, 75), 22.0);
+        }
         self.combo_t = 3.0;
         self.best_combo = self.best_combo.max(self.combo);
         let pts = base * self.mult() as u64;
@@ -654,8 +685,8 @@ impl Game {
             }
         }
         self.add_burst(kind.burst());
-        if self.ups[11] > 0 {
-            let st = self.ups[11] as f32;
+        if self.rank(Volatile) > 0 {
+            let st = self.rank(Volatile) as f32;
             self.explode(pos, 80.0 + 28.0 * st, 26.0 + 10.0 * st, false);
         }
         match kind {
@@ -678,19 +709,22 @@ impl Game {
             }
         }
         // upgrades
-        if from_dash && self.ups[3] > 0 {
-            self.p.hp = (self.p.hp + 6.0 * self.ups[3] as f32).min(self.p.max_hp);
+        if from_dash && self.linked(Vampiric, Bloodrush) {
+            self.add_burst(12.0);
         }
-        if self.ups[6] > 0 {
-            self.p.dash_cd = if from_dash { 0.0 } else { (self.p.dash_cd - 0.3 * self.ups[6] as f32).max(0.0) };
+        if from_dash && self.rank(Vampiric) > 0 {
+            self.p.hp = (self.p.hp + 6.0 * self.rank(Vampiric) as f32).min(self.p.max_hp);
+        }
+        if self.rank(Bloodrush) > 0 {
+            self.p.dash_cd = if from_dash { 0.0 } else { (self.p.dash_cd - 0.3 * self.rank(Bloodrush) as f32).max(0.0) };
         }
         if self.frenzy() {
             self.p.dash_cd = 0.0;
         }
-        if self.ups[2] > 0 {
-            let n = 5 + 3 * self.ups[2];
+        if self.rank(Shrapnel) > 0 {
+            let n = 5 + 3 * self.rank(Shrapnel);
             for _ in 0..n {
-                let a = rnd(0.0, 6.283);
+                let a = rnd(0.0, std::f32::consts::TAU);
                 self.projs.push(Proj::bullet(pos, vec2(a.cos(), a.sin()) * 520.0, 0.6, true));
             }
         }
@@ -745,9 +779,9 @@ impl Game {
                 return;
             }
             let life = rnd(7.0, 11.0);
-            g.chunks.push(Chunk { pos, vel: v, rot: rnd(0.0, 6.283), spin: rnd(-14.0, 14.0), life, kind, color, len, spurt });
+            g.chunks.push(Chunk { pos, vel: v, rot: rnd(0.0, std::f32::consts::TAU), spin: rnd(-14.0, 14.0), life, kind, color, len, spurt });
         };
-        let base = if dir == Vec2::ZERO { -1.5708 } else { dir.y.atan2(dir.x) };
+        let base = if dir == Vec2::ZERO { -std::f32::consts::FRAC_PI_2 } else { dir.y.atan2(dir.x) };
         let sp = 300.0 + 160.0 * lvl as f32;
         let dv = |spread: f32, k: f32| {
             let a = base + rnd(-spread, spread);
@@ -780,19 +814,13 @@ impl Game {
                 pos: vec2(rnd(80.0, W - 80.0), rnd(60.0, H - 120.0)),
                 r: rnd(30.0, 70.0) * big,
                 life: rnd(2.2, 3.2),
-                seed: rnd(0.0, 6.283),
+                seed: rnd(0.0, std::f32::consts::TAU),
             });
         }
     }
 
-    fn slash(&mut self) {
-        let (_, aim) = self.aim();
-        let aim = if aim == Vec2::ZERO { vec2(self.p.face, 0.0) } else { aim };
-        let step = self.p.chain;
-        let fin = step == 2;
-        self.p.chain = (step + 1) % 3;
-        self.p.chain_t = 0.75;
-        let cleave = self.ups[5] as f32;
+    fn slash(&mut self, aim: Vec2, fin: bool, power: f32) {
+        let cleave = self.rank(Cleave) as f32;
         let mut range = 100.0 + 25.0 * cleave;
         let mut half = (65.0 + 20.0 * cleave).min(120.0).to_radians();
         if fin {
@@ -822,13 +850,12 @@ impl Game {
         if fin {
             // rending wave: a piercing crescent that flies out of the finisher
             self.wave_id += 1;
-            let heavy = 1.0 + 0.3 * self.ups[4] as f32;
             self.projs.push(Proj {
                 pos: c + aim * 50.0,
                 vel: aim * 1050.0,
                 life: 0.5,
                 friendly: true,
-                dmg: 30.0 * heavy,
+                dmg: 30.0 * power,
                 shape: 3,
                 r: 38.0,
                 pierce: true,
@@ -838,9 +865,9 @@ impl Game {
             self.punch = self.punch.max(0.03);
         }
         self.audio.play(S_SLASH, if fin { 0.8 } else { 0.5 });
-        let base_dmg = if fin { 42.0 } else { 24.0 };
+        let base_dmg = power * if fin { 50.0 } else { 28.0 };
         let kbv = if fin { 720.0 } else { 420.0 };
-        let crit_p = (0.12 * self.ups[13] as f32).min(0.6);
+        let crit_p = (0.12 * self.rank(Executioner) as f32).min(0.6);
         let mut hits: Vec<usize> = vec![];
         for (i, e) in self.enemies.iter().enumerate() {
             if e.dead {
@@ -879,10 +906,8 @@ impl Game {
             }
             let crit = rnd(0.0, 1.0) < crit_p;
             let mut dmg: f32 = base_dmg * if crit { 3.0 } else { 1.0 };
-            let weak = {
-                let e = &self.enemies[i];
-                !e.kind.is_boss() && e.hp <= e.max_hp * 0.22
-            };
+            dmg = self.detonate_mark(i, dmg);
+            let weak = self.weak_target(i);
             self.gore_lvl = if fin { 1 } else { 0 };
             if weak {
                 dmg = dmg.max(self.enemies[i].hp * 2.0 + 10.0);
@@ -904,13 +929,11 @@ impl Game {
             }
             landed.push(i);
         }
-        if self.ups[8] > 0 && !landed.is_empty() {
-            let st = self.ups[8] as f32;
-            let src = self.enemies[landed[0]].center();
-            self.fxs.push(Fx::bolt(c, src, 2.0, 0.16, col(120, 200, 255)));
-            self.chain_lightning(src, &landed, 12.0 * (1.0 + 0.3 * st), 1 + self.ups[8] as usize);
-        }
-        // parry: slashes bat enemy bullets back at the nearest enemy
+        self.arc_hits(c, &landed);
+        self.parry(c, aim, range, half);
+    }
+
+    fn parry(&mut self, c: Vec2, aim: Vec2, range: f32, half: f32) {
         let mut reflect: Vec<usize> = vec![];
         for (i, pr) in self.projs.iter().enumerate() {
             if pr.friendly || pr.shape == 1 {
@@ -922,7 +945,6 @@ impl Game {
             }
         }
         let nref = reflect.len();
-        let heavy = 1.0 + 0.3 * self.ups[4] as f32;
         for &i in reflect.iter() {
             let at = self.projs[i].pos;
             let mut best: Option<(Vec2, f32)> = None;
@@ -939,25 +961,22 @@ impl Game {
             let pj = &mut self.projs[i];
             pj.vel = d * 800.0;
             pj.friendly = true;
-            pj.dmg = 45.0 * heavy;
+            pj.dmg = 45.0;
             pj.r = 9.0;
             pj.life = 2.5;
             self.fxs.push(Fx::ring(at, 4.0, 44.0, 4.0, 0.22, col(255, 225, 120)));
             self.streaks(at, Vec2::ZERO, 0.0, 7, 380.0, col(255, 235, 150));
         }
         if nref > 0 {
+            if self.arsenal.active == Weapon::Blade {
+                self.p.dash_cd = 0.0;
+            }
             self.popup(c - vec2(0.0, 70.0), "PARRY!".to_string(), col(255, 225, 120), 28.0);
             self.hitstop = self.hitstop.max(0.06);
             self.add_shake(5.0);
             self.add_burst(8.0 * nref as f32);
             self.audio.play(S_CHIME + 3, 0.6);
         }
-        let mut cd = if fin { 0.42 } else { 0.26 };
-        if self.frenzy() {
-            cd *= 0.6;
-        }
-        cd *= 0.88f32.powi(self.ups[14] as i32);
-        self.p.atk_cd = cd;
     }
 
     fn start_dash(&mut self) {
@@ -968,11 +987,12 @@ impl Game {
         if self.p.on_ground && dir.y > 0.0 {
             dir = vec2(dir.x.signum(), 0.0);
         }
+        self.build.primed = self.rank(Afterburn) > 0;
         self.p.dash_dir = dir;
-        self.p.dash_t = 0.17 * (1.0 + 0.25 * self.ups[0] as f32);
+        self.p.dash_t = 0.17 * (1.0 + 0.25 * self.rank(LongDash) as f32);
         self.p.dash_id += 1;
         self.p.invuln = self.p.invuln.max(self.p.dash_t + 0.12);
-        self.p.dash_cd = 0.9 * 0.8f32.powi(self.ups[1] as i32);
+        self.p.dash_cd = 0.9 * 0.8f32.powi(self.rank(QuickDash) as i32);
         self.p.face = if dir.x >= 0.0 { 1.0 } else { -1.0 };
         self.p.vel = Vec2::ZERO;
         self.audio.play(S_DASH, 0.6);
@@ -987,10 +1007,26 @@ impl Game {
         }
     }
 
+    fn update_pause(&mut self) {
+        let clicked = |row| is_mouse_button_pressed(MouseButton::Left) && pause_rect(row).contains(mouse_v());
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::P) || clicked(0) {
+            self.paused = false;
+        } else if is_key_pressed(KeyCode::T) || clicked(1) {
+            self.clear_run();
+        } else if cfg!(not(target_arch = "wasm32")) && (is_key_pressed(KeyCode::Q) || clicked(2)) {
+            self.quit = true;
+        }
+    }
+
     // ---------- update ----------
 
     fn update(&mut self, real_dt: f32) {
+        if self.paused {
+            self.update_pause();
+            return;
+        }
         self.time += real_dt;
+        self.view_shift = if self.shake > 0.0 { vec2(rnd(-self.shake, self.shake), rnd(-self.shake, self.shake)) } else { Vec2::ZERO };
         self.shake = (self.shake - 55.0 * real_dt).max(0.0);
         self.flash.a = (self.flash.a - 1.8 * real_dt).max(0.0);
         self.punch *= (1.0 - 11.0 * real_dt).max(0.0);
@@ -1008,46 +1044,37 @@ impl Game {
             }
             State::Upgrade => {
                 self.update_fx(real_dt * 0.3);
-                let mut pick: Option<usize> = None;
-                if is_key_pressed(KeyCode::Key1) {
-                    pick = Some(0);
-                }
-                if is_key_pressed(KeyCode::Key2) {
-                    pick = Some(1);
-                }
-                if is_key_pressed(KeyCode::Key3) {
-                    pick = Some(2);
-                }
-                if is_mouse_button_pressed(MouseButton::Left) {
-                    let m = mouse_v();
-                    for k in 0..3 {
-                        if card_rect(k).contains(m) {
-                            pick = Some(k);
-                        }
-                    }
-                }
-                if let Some(k) = pick {
-                    let u = self.choices[k];
-                    self.ups[u] += 1;
-                    if u == 7 {
-                        self.p.max_hp += 25.0;
-                        self.p.hp = (self.p.hp + 25.0).min(self.p.max_hp);
-                    }
-                    self.audio.play(S_UPGRADE, 0.8);
-                    let c = self.p.center();
-                    self.fxs.push(Fx::ring(c, 10.0, 220.0, 7.0, 0.55, col(255, 220, 100)));
-                    self.fxs.push(Fx::glow(c, 20.0, 110.0, 0.3, col(255, 220, 100)));
-                    self.embers(c, col(255, 220, 100), 30);
-                    self.state = State::Play;
-                    self.start_wave();
-                }
+                self.update_shop();
             }
             State::Play => {
                 if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::P) {
-                    self.paused = !self.paused;
-                }
-                if self.paused {
+                    self.paused = true;
+                    self.p.attack_buffer = 0.0;
                     return;
+                }
+                // Accept weapon changes even during hitstop.
+                let keys = [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3];
+                if let Some(slot) = keys.into_iter().position(is_key_pressed) {
+                    let weapon = WEAPONS[slot];
+                    if self.arsenal.levels[slot] == 0 {
+                        let key = ["F", "G", "H"][slot];
+                        self.popup(
+                            self.p.center() - vec2(0.0, 65.0),
+                            format!("UNLOCK WITH [{key}] IN SHOP"),
+                            weapon.color(),
+                            20.0,
+                        );
+                    } else {
+                        self.equip(weapon);
+                    }
+                } else if is_key_pressed(KeyCode::Tab) {
+                    self.cycle_weapon();
+                }
+                if is_mouse_button_pressed(MouseButton::Left)
+                    || is_key_pressed(KeyCode::J)
+                    || is_key_pressed(KeyCode::Z)
+                {
+                    self.p.attack_buffer = 0.15;
                 }
                 if self.hitstop > 0.0 {
                     self.hitstop -= real_dt;
@@ -1167,18 +1194,7 @@ impl Game {
 
         // wave clear
         if self.to_spawn == 0 && self.enemies.is_empty() && self.state == State::Play {
-            self.p.hp = (self.p.hp + 15.0).min(self.p.max_hp);
-            self.pick_choices();
-            self.state = State::Upgrade;
-            self.audio.play(S_UPGRADE, 0.6);
-        }
-    }
-
-    fn pick_choices(&mut self) {
-        let mut pool: Vec<usize> = (0..UPGRADES.len()).collect();
-        for k in 0..3 {
-            let i = rand::gen_range(0, pool.len());
-            self.choices[k] = pool.swap_remove(i);
+            self.open_shop();
         }
     }
 
@@ -1188,7 +1204,7 @@ impl Game {
         let dirx = (right as i32 - left as i32) as f32;
         let jump = is_key_pressed(KeyCode::W) || is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::Space);
         let down = is_key_down(KeyCode::S) || is_key_down(KeyCode::Down);
-        let attack = is_mouse_button_down(MouseButton::Left) || is_key_down(KeyCode::J) || is_key_down(KeyCode::Z);
+        let held = is_mouse_button_down(MouseButton::Left) || is_key_down(KeyCode::J) || is_key_down(KeyCode::Z);
         let dash = is_mouse_button_pressed(MouseButton::Right)
             || is_key_pressed(KeyCode::LeftShift)
             || is_key_pressed(KeyCode::RightShift)
@@ -1197,12 +1213,8 @@ impl Game {
 
         let p = &mut self.p;
         p.dash_cd = (p.dash_cd - dt).max(0.0);
-        p.atk_cd -= dt;
+        self.arsenal.tick(dt);
         p.slash_t -= dt;
-        p.chain_t -= dt;
-        if p.chain_t <= 0.0 {
-            p.chain = 0;
-        }
         p.invuln = (p.invuln - dt).max(0.0);
         p.drop_t -= dt;
         for t in p.trail.iter_mut() {
@@ -1218,7 +1230,7 @@ impl Game {
         let mut jumped = false;
         let mut landed = 0.0f32;
         let mut dash_ended = false;
-        let maxj = 2 + self.ups[12] as u8;
+        let maxj = 2 + self.rank(Wings) as u8;
         if self.p.dash_t > 0.0 {
             self.dash_fx();
             let speed = 1500.0;
@@ -1253,8 +1265,8 @@ impl Game {
                 self.damage_enemy(i, 48.0, dd, 650.0, true);
             }
         } else {
+            let max = 340.0 * (1.0 + 0.1 * self.rank(Adrenaline) as f32);
             let p = &mut self.p;
-            let max = 340.0 * (1.0 + 0.1 * self.ups[14] as f32);
             let accel = if p.on_ground { 3200.0 } else { 2000.0 };
             if dirx != 0.0 {
                 p.vel.x = approach(p.vel.x, dirx * max, accel * dt);
@@ -1289,10 +1301,11 @@ impl Game {
             }
         }
 
-        if dash_ended && self.ups[9] > 0 {
-            let st = self.ups[9] as f32;
+        if dash_ended && self.rank(Nova) > 0 {
+            let st = self.rank(Nova) as f32;
             let c = self.p.center();
-            self.nova(c, 120.0 + 35.0 * st, 28.0 + 10.0 * st);
+            let scale = if self.rank(QuickDash) > 0 { 2.0 } else { 1.0 };
+            self.nova(c, 120.0 + 35.0 * st, (28.0 + 10.0 * st) * scale);
         }
         let feet = self.p.pos;
         if jumped {
@@ -1321,8 +1334,9 @@ impl Game {
             self.p.face = mouse_dir.x.signum();
         }
 
-        if attack && self.p.atk_cd <= 0.0 && self.p.dash_t <= 0.0 {
-            self.slash();
+        if self.consume_attack(held, dt) {
+            let dir = if mouse_dir == Vec2::ZERO { vec2(self.p.face, 0.0) } else { mouse_dir };
+            self.attack(dir);
         }
         if (is_key_pressed(KeyCode::Q) || is_key_pressed(KeyCode::E)) && self.burst >= 100.0 && self.p.dash_t <= 0.0 {
             self.void_burst();
@@ -1356,7 +1370,7 @@ impl Game {
         };
         set_camera(&cam(1.0 + self.punch));
         clear_background(col(8, 6, 14));
-        let sh = if self.shake > 0.0 { vec2(rnd(-self.shake, self.shake), rnd(-self.shake, self.shake)) } else { Vec2::ZERO };
+        let sh = self.view_shift;
         let cx = self.cam_x - sh.x;
         let off = |p: Vec2| vec2(p.x - cx, p.y + sh.y);
 
@@ -1505,7 +1519,7 @@ impl Game {
         for f in self.fxs.iter() {
             draw_fx(f, fo);
         }
-        let nb = 2 * self.ups[10] as usize;
+        let nb = 2 * self.rank(Orbit) as usize;
         if nb > 0 && self.state != State::GameOver {
             let c0 = self.p.center();
             let rad = 64.0 + if nb > 4 { 12.0 } else { 0.0 };
@@ -1536,8 +1550,8 @@ impl Game {
             let q = off(p.pos);
             let mut c = p.color;
             c.a = p.life.min(1.0);
-            let d = measure_text(&p.text, None, p.size as u16, 1.0);
-            draw_text(&p.text, q.x - d.width / 2.0, q.y, p.size, c);
+            let d = label_size(&p.text, p.size);
+            label_text(&p.text, q.x - d.width / 2.0, q.y, p.size, c);
         }
         set_camera(&cam(1.0));
         if self.flash.a > 0.0 {
@@ -1561,9 +1575,17 @@ impl Game {
             draw_rectangle_lines(0.0, 0.0, W, H, 16.0, Color::new(1.0, 0.1, 0.0, a));
         }
         art::draw_vignette();
-        self.draw_hud();
+        if self.state != State::Upgrade {
+            self.draw_hud();
+        }
         self.draw_overlay();
         let m = mouse_v();
+        if self.state != State::Play || self.paused {
+            // A fine pointer keeps shop prices and controls visible.
+            draw_circle(m.x, m.y, 5.0, BLACK);
+            draw_circle(m.x, m.y, 3.0, WHITE);
+            return;
+        }
         draw_circle_lines(m.x, m.y, 12.0, 4.0, BLACK);
         draw_circle_lines(m.x, m.y, 12.0, 2.0, WHITE);
         let red = col(255, 60, 60);
@@ -1632,19 +1654,22 @@ impl Game {
             draw_line(prev.x, prev.y, nxt.x, nxt.y, 4.0 - k * 0.8, col(255, 50, 80));
             prev = nxt;
         }
-        // blade
-        let bdir = if p.dash_t > 0.0 {
-            p.dash_dir
-        } else if slashing {
-            let ang = [-70.0f32, 0.0, 35.0][slash_idx].to_radians() * face;
-            let (s, co) = ang.sin_cos();
-            vec2(p.slash_dir.x * co - p.slash_dir.y * s, p.slash_dir.x * s + p.slash_dir.y * co)
+        if self.arsenal.active == Weapon::Blade {
+            let bdir = if p.dash_t > 0.0 {
+                p.dash_dir
+            } else if slashing {
+                let ang = [-70.0f32, 0.0, 35.0][slash_idx].to_radians() * face;
+                let (s, co) = ang.sin_cos();
+                vec2(p.slash_dir.x * co - p.slash_dir.y * s, p.slash_dir.x * s + p.slash_dir.y * co)
+            } else {
+                vec2(face * 0.82, -0.57)
+            };
+            let tip = f.hand_front + bdir * 34.0;
+            draw_line(f.hand_front.x, f.hand_front.y, tip.x, tip.y, 7.0, Color::new(0.3, 0.9, 1.0, 0.25));
+            draw_line(f.hand_front.x, f.hand_front.y, tip.x, tip.y, 2.5, WHITE);
         } else {
-            vec2(face * 0.82, -0.57)
-        };
-        let tip = f.hand_front + bdir * 34.0;
-        draw_line(f.hand_front.x, f.hand_front.y, tip.x, tip.y, 7.0, Color::new(0.3, 0.9, 1.0, 0.25));
-        draw_line(f.hand_front.x, f.hand_front.y, tip.x, tip.y, 2.5, WHITE);
+            self.draw_gun(f.hand_front);
+        }
         if p.dash_cd <= 0.0 && p.dash_t <= 0.0 {
             draw_circle_lines(feet.x, feet.y - PH / 2.0, 30.0, 1.5, Color::new(0.3, 0.9, 1.0, 0.18));
         }
@@ -1659,26 +1684,26 @@ impl Game {
         draw_rectangle(20.0, 20.0, 260.0, 20.0, col(50, 0, 0));
         draw_rectangle(20.0, 20.0, 260.0 * (p.hp / p.max_hp).max(0.0), 20.0, col(220, 30, 40));
         draw_rectangle_lines(20.0, 20.0, 260.0, 20.0, 2.0, WHITE);
-        draw_text(&format!("HP {:.0}/{:.0}", p.hp, p.max_hp), 26.0, 36.0, 20.0, WHITE);
+        label_text(format!("HP {:.0}/{:.0}", p.hp, p.max_hp), 26.0, 36.0, 20.0, WHITE);
         // dash cooldown
-        let cd_max = 0.9 * 0.8f32.powi(self.ups[1] as i32);
+        let cd_max = 0.9 * 0.8f32.powi(self.rank(QuickDash) as i32);
         let ready = 1.0 - (p.dash_cd / cd_max).clamp(0.0, 1.0);
         draw_rectangle(20.0, 46.0, 260.0, 10.0, col(10, 30, 40));
         draw_rectangle(20.0, 46.0, 260.0 * ready, 10.0, if ready >= 1.0 { col(40, 230, 255) } else { col(20, 120, 150) });
-        draw_text(if ready >= 1.0 { "DASH READY" } else { "DASH" }, 286.0, 56.0, 18.0, col(120, 220, 255));
+        label_text(if ready >= 1.0 { "DASH READY" } else { "DASH" }, 286.0, 56.0, 18.0, col(120, 220, 255));
         // score / wave
-        draw_text(&format!("SCORE {}", self.score), 20.0, 90.0, 32.0, WHITE);
-        draw_text(&format!("WAVE {}  TIER {}", self.wave, 1 + self.wave / 3), 20.0, 116.0, 22.0, col(200, 180, 255));
+        label_text(format!("SCORE {}", self.score), 20.0, 90.0, 32.0, WHITE);
+        label_text(format!("WAVE {}  TIER {}", self.wave, 1 + self.wave / 3), 20.0, 116.0, 22.0, col(200, 180, 255));
         // combo
         if self.combo > 0 {
             let s = format!("{} COMBO  x{}", self.combo, self.mult());
-            let d = measure_text(&s, None, 36, 1.0);
+            let d = label_size(&s, 36.0);
             let c = if self.frenzy() { col(255, 80, 40) } else { col(255, 220, 100) };
-            draw_text(&s, W - d.width - 24.0, 50.0, 36.0, c);
+            label_text(&s, W - d.width - 24.0, 50.0, 36.0, c);
             draw_rectangle(W - 224.0, 60.0, 200.0, 6.0, col(40, 30, 10));
             draw_rectangle(W - 224.0, 60.0, 200.0 * (self.combo_t / 3.0).clamp(0.0, 1.0), 6.0, c);
             if self.frenzy() {
-                draw_text("FRENZY", W - 130.0, 90.0, 28.0, col(255, 80, 40));
+                label_text("FRENZY", W - 130.0, 90.0, 28.0, col(255, 80, 40));
             }
         }
         // void burst meter
@@ -1686,30 +1711,21 @@ impl Game {
         draw_rectangle(20.0, 60.0, 260.0, 7.0, col(30, 10, 40));
         let pulse = if ready { 0.7 + 0.3 * (self.time * 10.0).sin() } else { 1.0 };
         draw_rectangle(20.0, 60.0, 260.0 * (self.burst / 100.0).clamp(0.0, 1.0), 7.0, Color::new(0.9 * pulse, 0.35 * pulse, 1.0 * pulse, 1.0));
-        draw_text(if ready { "VOID BURST READY [Q]" } else { "VOID BURST" }, 286.0, 68.0, 18.0, col(235, 140, 255));
+        label_text(if ready { "VOID BURST READY [Q]" } else { "VOID BURST" }, 286.0, 68.0, 18.0, col(235, 140, 255));
         // boss bar
         if let Some(b) = self.enemies.iter().find(|e| e.kind.is_boss() && !e.dead) {
             let bw = 560.0;
             let bx = (W - bw) / 2.0;
             let (bc, _) = b.kind.color();
-            center_text(b.kind.name(), 22.0, 24.0, WHITE);
-            draw_rectangle(bx, 30.0, bw, 16.0, col(30, 10, 10));
+            center_text(b.kind.name(), 76.0, 24.0, WHITE);
+            draw_rectangle(bx, 84.0, bw, 16.0, col(30, 10, 10));
             let k = (b.hp / b.max_hp).clamp(0.0, 1.0);
             let fc = if b.phase > 0 && ((self.time * 8.0) as i32 % 2 == 0) { WHITE } else { bc };
-            draw_rectangle(bx, 30.0, bw * k, 16.0, fc);
-            draw_rectangle(bx + bw * 0.5 - 1.0, 28.0, 2.0, 20.0, WHITE);
-            draw_rectangle_lines(bx, 30.0, bw, 16.0, 2.0, WHITE);
+            draw_rectangle(bx, 84.0, bw * k, 16.0, fc);
+            draw_rectangle(bx + bw * 0.5 - 1.0, 82.0, 2.0, 20.0, WHITE);
+            draw_rectangle_lines(bx, 84.0, bw, 16.0, 2.0, WHITE);
         }
-        // upgrades
-        let mut y = 130.0;
-        for (i, &n) in self.ups.iter().enumerate() {
-            if n > 0 {
-                let s = format!("{} {}", UPGRADES[i].0, n);
-                let d = measure_text(&s, None, 18, 1.0);
-                draw_text(&s, W - d.width - 24.0, y + 20.0, 18.0, col(180, 160, 220));
-                y += 20.0;
-            }
-        }
+        self.draw_build();
     }
 
     fn draw_overlay(&self) {
@@ -1719,28 +1735,12 @@ impl Game {
                 center_text("VOID DASH", 250.0, 120.0, col(230, 40, 60));
                 center_text("Press ENTER / SPACE / CLICK to start", 330.0, 30.0, WHITE);
                 center_text("A/D move   W/Space jump (x2)   S drop through", 410.0, 24.0, col(200, 200, 220));
-                center_text("Left Click / J / Z slash   Right Click / Shift / K / X dash (aim with mouse)", 445.0, 24.0, col(200, 200, 220));
-                center_text("Q / E VOID BURST (fills as you fight)   Slash enemy bullets to parry   3rd slash breaks guards", 480.0, 24.0, col(200, 200, 220));
+                center_text("Left Click / J / Z attack   Right Click / Shift / K / X dash (aim with mouse)", 445.0, 24.0, col(200, 200, 220));
+                center_text("Q / E VOID BURST (fills as you fight)   Third attacks break guards and parry", 480.0, 24.0, col(200, 200, 220));
                 center_text("Esc / P pause   R / Enter restart on game over", 515.0, 24.0, col(200, 200, 220));
+                center_text("1 Blade    2 Rail    3 Scatter    /    Tab cycles weapons    /    Forge between waves", 552.0, 24.0, col(255, 211, 105));
             }
-            State::Upgrade => {
-                draw_rectangle(0.0, 0.0, W, H, Color::new(0.0, 0.0, 0.0, 0.7));
-                center_text("WAVE CLEARED - PICK AN UPGRADE", 140.0, 42.0, WHITE);
-                let m = mouse_v();
-                for k in 0..3 {
-                    let r = card_rect(k);
-                    let hover = r.contains(m);
-                    draw_rectangle(r.x, r.y, r.w, r.h, if hover { col(70, 30, 100) } else { col(36, 20, 54) });
-                    draw_rectangle_lines(r.x, r.y, r.w, r.h, 3.0, if hover { WHITE } else { col(150, 90, 220) });
-                    let u = self.choices[k];
-                    draw_text(&format!("[{}]", k + 1), r.x + 20.0, r.y + 44.0, 30.0, col(255, 220, 100));
-                    draw_text(UPGRADES[u].0, r.x + 20.0, r.y + 100.0, 34.0, WHITE);
-                    draw_text(UPGRADES[u].1, r.x + 20.0, r.y + 140.0, 20.0, col(200, 190, 230));
-                    if self.ups[u] > 0 {
-                        draw_text(&format!("owned: {}", self.ups[u]), r.x + 20.0, r.y + 200.0, 20.0, col(140, 220, 140));
-                    }
-                }
-            }
+            State::Upgrade => self.draw_shop(),
             State::GameOver => {
                 draw_rectangle(0.0, 0.0, W, H, Color::new(0.2, 0.0, 0.0, 0.55));
                 center_text("YOU DIED", 280.0, 110.0, col(230, 40, 60));
@@ -1750,16 +1750,38 @@ impl Game {
             State::Play => {
                 if self.paused {
                     draw_rectangle(0.0, 0.0, W, H, Color::new(0.0, 0.0, 0.0, 0.55));
-                    center_text("PAUSED", 340.0, 90.0, WHITE);
-                    center_text("Esc / P to resume", 390.0, 28.0, col(200, 200, 220));
+                    center_text("PAUSED", 265.0, 84.0, WHITE);
+                    let options = [
+                        ("[P / ESC]   RESUME", Weapon::Blade.color()),
+                        ("[T]   QUIT TO TITLE", col(255, 218, 116)),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        ("[Q]   QUIT GAME", col(255, 100, 116)),
+                    ];
+                    for (row, (label, tint)) in options.into_iter().enumerate() {
+                        let rect = pause_rect(row);
+                        progression::panel(rect, tint, true);
+                        center_text(label, rect.y + 35.0, 25.0, tint);
+                    }
+                    let tips = [
+                        (Weapon::Blade, "Reflect bullets to reset your dash."),
+                        (Weapon::Rail, "+50% at range. Marks boost the next Blade or Scatter hit by 50%."),
+                        (Weapon::Scatter, "Break guards up close. Swap after two quick blasts."),
+                    ];
+                    draw_rectangle(155.0, 518.0, W - 310.0, 128.0, col(17, 13, 33));
+                    for (weapon, tip) in tips {
+                        let y = 554.0 + weapon as usize as f32 * 36.0;
+                        let slot = weapon as usize + 1;
+                        label_text(format!("[{slot}] {}", weapon.name()), 180.0, y, 21.0, weapon.color());
+                        label_text(tip, 375.0, y, 21.0, WHITE);
+                    }
                 }
             }
         }
     }
 }
 
-fn card_rect(k: usize) -> Rect {
-    Rect::new(150.0 + k as f32 * 360.0, 230.0, 320.0, 260.0)
+fn pause_rect(row: usize) -> Rect {
+    Rect::new(W / 2.0 - 170.0, 310.0 + row as f32 * 68.0, 340.0, 54.0)
 }
 
 fn window_conf() -> Conf {
@@ -1778,10 +1800,18 @@ async fn main() {
     rand::srand(macroquad::miniquad::date::now() as u64);
     let audio = Audio::new().await;
     let mut game = Game::new(audio);
+    // Prepare all printable UI glyphs before submitting the first draw call.
+    let glyphs: String = (' '..='~').collect();
+    for size in FONT_SIZES {
+        measure_text(&glyphs, None, size, 1.0);
+    }
     show_mouse(false);
     loop {
         let dt = get_frame_time();
         game.update(dt);
+        if game.quit {
+            break;
+        }
         game.draw();
         next_frame().await;
     }

@@ -127,7 +127,9 @@ pub fn make_enemy(kind: Kind, x: f32, wave: u32) -> Enemy {
         Kind::Warden => (vec2(84.0, 152.0), 620.0 + 55.0 * w, FLOOR),
         Kind::Eye => (vec2(96.0, 96.0), 560.0 + 50.0 * w, 250.0),
     };
-    let hp = if kind.is_boss() { hp } else { hp * hpm };
+    // Grow past the initial linear curve as weapon ranks and linked cards accumulate.
+    let late = (w - 10.0).max(0.0);
+    let hp = if kind.is_boss() { hp } else { hp * hpm } * (1.0 + 0.012 * late);
     Enemy {
         kind,
         pos: vec2(x, y),
@@ -144,12 +146,14 @@ pub fn make_enemy(kind: Kind, x: f32, wave: u32) -> Enemy {
         aux2: 0.0,
         t: rnd(0.0, 6.0),
         on_ground: !kind.flying(),
+        elite: false,
         last_dash: 0,
         dead: false,
         mode: 0,
         phase: 0,
         n: 0,
         stun: 0.0,
+        marked: 0.0,
         face: 1.0,
         tx: 0.0,
         orb_cd: 0.0,
@@ -181,6 +185,7 @@ const UNLOCKS: [(Kind, u32); 8] = [
 impl Game {
     pub fn start_wave(&mut self) {
         self.wave += 1;
+        self.add_burst(15.0 * self.rank(Capacitor) as f32);
         let boss = self.wave % 5 == 0;
         self.to_spawn = if boss { 5 + self.wave } else { 5 + self.wave * 3 };
         self.spawn_t = 1.0;
@@ -233,7 +238,14 @@ impl Game {
             x = if x < 30.0 { self.cam_x + W + 60.0 } else { self.cam_x - 60.0 };
         }
         let x = x.clamp(30.0, ARENA - 30.0);
-        self.enemies.push(make_enemy(kind, x, self.wave));
+        let mut enemy = make_enemy(kind, x, self.wave);
+        // Every fifth spawn from wave six is an elite. Keep the attack tells intact.
+        if self.wave >= 6 && self.to_spawn.is_multiple_of(5) {
+            enemy.max_hp *= 1.5;
+            enemy.hp = enemy.max_hp;
+            enemy.elite = true;
+        }
+        self.enemies.push(enemy);
     }
 
     pub fn update_enemies(&mut self, dt: f32) {
@@ -248,6 +260,7 @@ impl Game {
             e.flash -= dt;
             e.t += dt;
             e.orb_cd -= dt;
+            e.marked = (e.marked - dt).max(0.0);
             e.stun = (e.stun - dt).max(0.0);
             let ec = e.center();
             let to_p = pc.x - e.pos.x;
@@ -606,7 +619,7 @@ impl Game {
 
     pub fn add_burst(&mut self, v: f32) {
         let was = self.burst;
-        let gain = v * (1.0 + 0.5 * self.ups[15] as f32);
+        let gain = v * (1.0 + 0.5 * self.rank(Hunger) as f32);
         self.burst = (self.burst + gain).min(100.0);
         if was < 100.0 && self.burst >= 100.0 {
             let c = self.p.center();
@@ -702,7 +715,7 @@ impl Game {
 
     pub fn update_blades(&mut self, dt: f32) {
         let _ = dt;
-        let n = 2 * self.ups[10] as usize;
+        let n = 2 * self.rank(Orbit) as usize;
         if n == 0 {
             return;
         }
@@ -737,7 +750,7 @@ impl Game {
         }
         for (i, d) in hits {
             self.enemies[i].orb_cd = 0.3;
-            let dmg = 13.0 * (1.0 + 0.25 * self.ups[4] as f32);
+            let dmg = 13.0 * (1.0 + 0.25 * self.rank(Heavy) as f32);
             self.damage_enemy_ex(i, dmg, d, 220.0, false, true);
         }
     }
@@ -854,7 +867,17 @@ impl Game {
     // ---------- drawing ----------
 
     pub fn draw_enemy(&self, e: &Enemy, cx: f32, shy: f32) {
+        if e.elite {
+            let c = e.center() + vec2(-cx, shy);
+            let radius = e.size.max_element() * 0.65;
+            draw_poly_lines(c.x, c.y, 6, radius, self.time * 55.0, 2.0, col(255, 185, 75));
+        }
         let feet = vec2(e.pos.x - cx, e.pos.y + shy);
+        if e.marked > 0.0 {
+            let top = feet.y - e.size.y - 16.0;
+            draw_poly_lines(feet.x, top, 4, 8.0, 0.0, 3.0, Weapon::Rail.color());
+            draw_circle(feet.x, top, 2.5, WHITE);
+        }
         let hit = e.flash > 0.0;
         let kind = e.kind;
         let toward = if self.p.pos.x >= e.pos.x { 1.0 } else { -1.0 };
@@ -1332,7 +1355,7 @@ fn ai_eye(e: &mut Enemy, dt: f32, pc: Vec2, ev: &mut Vec<Ev>) {
                     1 => {
                         e.aux = 2.6;
                         e.aux2 = 0.0;
-                        e.tx = rnd(0.0, 6.28);
+                        e.tx = rnd(0.0, std::f32::consts::TAU);
                     }
                     2 => {
                         set_wind(e, 1.0 * spd.max(0.8));
@@ -1443,12 +1466,12 @@ impl Game {
             self.enemies[i].dead = true;
             let p = self.enemies[i].center();
             let k = self.enemies[i].kind;
-            self.gore(p, Vec2::ZERO, 14, 3.14, 420.0, 1);
+            self.gore(p, Vec2::ZERO, 14, std::f32::consts::PI, 420.0, 1);
             self.fxs.push(Fx::ring(p, 6.0, 70.0, 4.0, 0.3, k.color().0));
         }
         self.projs.retain(|p| p.friendly);
         self.to_spawn = 0;
-        self.gore(pos, Vec2::ZERO, 160, 3.14, 900.0, 18);
+        self.gore(pos, Vec2::ZERO, 160, std::f32::consts::PI, 900.0, 18);
         self.fxs.push(Fx::glow(pos, 30.0, 320.0, 0.6, bc));
         self.fxs.push(Fx::ring(pos, 20.0, 700.0, 16.0, 0.9, WHITE));
         self.fxs.push(Fx::ring(pos, 10.0, 520.0, 12.0, 0.7, bc));

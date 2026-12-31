@@ -5,6 +5,7 @@ pub enum FxKind {
     Slash,
     Ring,
     Glow,
+    Tracer,
     Slice,
     Streak,
     Bolt,
@@ -57,6 +58,14 @@ impl Fx {
         f.b = r1;
         f
     }
+    pub fn tracer(start: Vec2, end: Vec2, width: f32, color: Color) -> Fx {
+        let mut fx = Self::base(FxKind::Tracer, start, 0.16, color);
+        fx.a = end.x;
+        fx.b = end.y;
+        fx.c = width;
+        fx
+    }
+
     pub fn slice(pos: Vec2, angle: f32, len: f32, thick: f32, life: f32, color: Color) -> Fx {
         let mut f = Fx::base(FxKind::Slice, pos, life, color);
         f.a = angle;
@@ -99,6 +108,12 @@ pub fn draw_fx(f: &Fx, o: Vec2) {
             draw_circle(p.x, p.y, r * 1.5, alpha(f.color, 0.10 * k));
             draw_circle(p.x, p.y, r, alpha(f.color, 0.35 * k));
             draw_circle(p.x, p.y, r * 0.5, alpha(WHITE, 0.8 * k));
+        }
+        FxKind::Tracer => {
+            let tip = vec2(f.a, f.b) + o;
+            draw_line(p.x, p.y, tip.x, tip.y, f.c * 1.8, alpha(f.color, 0.3 * k));
+            draw_line(p.x, p.y, tip.x, tip.y, f.c * k, alpha(f.color, k));
+            draw_line(p.x, p.y, tip.x, tip.y, 1.5, alpha(WHITE, k));
         }
         FxKind::Slice => {
             // sharp diamond that snaps open then thins out
