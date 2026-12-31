@@ -358,7 +358,8 @@ pub(super) fn panel(r: Rect, accent: Color, enabled: bool) {
 
 impl Game {
     pub(super) fn draw_shop(&self) {
-        draw_rectangle(0.0, 0.0, W, H, Color::new(0.02, 0.01, 0.06, 0.95));
+        let view = self.view;
+        draw_rectangle(view.x, view.y, view.w, view.h, Color::new(0.02, 0.01, 0.06, 0.95));
         center_text(
             &format!(
                 "WAVE {} CLEAR   /   {} SHARDS",
@@ -574,7 +575,7 @@ impl Game {
             return;
         }
         let mut y = 126.0;
-        let mut right = W - 24.0;
+        let mut right = self.view.w - 24.0;
         for &u in POOL {
             if self.rank(u) > 0 {
                 let card = &CARDS[u as usize];

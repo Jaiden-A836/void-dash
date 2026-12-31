@@ -62,9 +62,83 @@ fn label_text(text: impl AsRef<str>, x: f32, y: f32, size: f32, color: Color) {
     );
 }
 
+// The entire framebuffer is visible. Extra space reveals more of the arena.
+fn game_viewport(width: i32, height: i32, dpi: f32) -> Rect {
+    let pixels = vec2(width.max(1) as f32, height.max(1) as f32);
+    let fit = (pixels.x / W).min(pixels.y / H) / dpi;
+    let scale = dpi * fit.min(fit.sqrt());
+    let size = pixels / scale;
+    let origin = (vec2(W, H) - size) * 0.5;
+    Rect::new(origin.x, origin.y, size.x, size.y)
+}
+
+fn screen_camera(view: Rect) -> Camera2D {
+    Camera2D {
+        target: view.center(),
+        zoom: vec2(2.0 / view.w, 2.0 / view.h),
+        ..Default::default()
+    }
+}
+
+fn current_view() -> Rect {
+    let (width, height, dpi) = framebuffer_size();
+    game_viewport(width, height, dpi)
+}
+
+fn framebuffer_size() -> (i32, i32, f32) {
+    let (width, height) = macroquad::miniquad::window::screen_size();
+    #[cfg(not(target_arch = "wasm32"))]
+    let dpi = screen_dpi_scale();
+    // Miniquad caches the initial browser DPI even when the canvas moves
+    // between displays. Read the same live scale used by its resize handler.
+    #[cfg(target_arch = "wasm32")]
+    let dpi = unsafe { macroquad::miniquad::native::wasm::dpi_scale() };
+    (width as i32, height as i32, dpi)
+}
+
+fn to_game(point: Vec2, (width, height, dpi): (i32, i32, f32)) -> Vec2 {
+    let view = game_viewport(width, height, dpi);
+    view.point() + point * (view.w / width.max(1) as f32)
+}
+
 fn mouse_v() -> Vec2 {
-    let (mx, my) = mouse_position();
-    vec2(mx * W / screen_width(), my * H / screen_height())
+    to_game(Vec2::from(mouse_position()) * screen_dpi_scale(), framebuffer_size())
+}
+
+fn over_game(point: Vec2) -> bool {
+    current_view().contains(point)
+}
+
+#[cfg(target_os = "macos")]
+fn game_cursor() -> Option<Vec2> {
+    use macroquad::miniquad::native::apple::frameworks::{
+        msg_send, sel, sel_impl, NSPoint, ObjcId, BOOL, YES,
+    };
+
+    // AppKit stops sending mouseMoved on exit. Query the live position before
+    // hiding the process-wide cursor, including when the window loses focus.
+    let view = macroquad::miniquad::window::apple_view();
+    // SAFETY: Miniquad owns this view and runs the frame loop on the main thread.
+    unsafe {
+        let window: ObjcId = msg_send![view, window];
+        if window.is_null() {
+            return None;
+        }
+        let active: BOOL = msg_send![window, isKeyWindow];
+        if active != YES {
+            return None;
+        }
+        let point: NSPoint = msg_send![window, mouseLocationOutsideOfEventStream];
+        let position = vec2(point.x as f32, screen_height() - point.y as f32);
+        let cursor = to_game(position * screen_dpi_scale(), framebuffer_size());
+        over_game(cursor).then_some(cursor)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn game_cursor() -> Option<Vec2> {
+    let cursor = mouse_v();
+    over_game(cursor).then_some(cursor)
 }
 
 fn rnd(a: f32, b: f32) -> f32 {
@@ -304,6 +378,7 @@ struct Game {
     build: Build,
     arsenal: Arsenal,
     choices: [Upgrade; 3],
+    view: Rect,
     cam_x: f32,
     time: f32,
     audio: Audio,
@@ -370,6 +445,7 @@ impl Game {
             build: Build::default(),
             arsenal: Arsenal::default(),
             choices: [LongDash, QuickDash, Shrapnel],
+            view: Rect::new(0.0, 0.0, W, H),
             cam_x: ARENA / 2.0 - W / 2.0,
             time: 0.0,
             audio,
@@ -384,7 +460,9 @@ impl Game {
 
     fn clear_run(&mut self) {
         let audio = std::mem::take(&mut self.audio);
+        let view = self.view;
         *self = Game::new(audio);
+        self.resize(view);
     }
 
     fn popup(&mut self, pos: Vec2, text: String, color: Color, size: f32) {
@@ -399,10 +477,26 @@ impl Game {
         self.combo >= 12
     }
 
+    fn resize(&mut self, view: Rect) {
+        self.view = view;
+        self.clamp_camera();
+    }
+
+    fn clamp_camera(&mut self) {
+        let margin = ((ARENA - self.view.w) * 0.5).max(0.0);
+        let center = (ARENA - W) * 0.5;
+        self.cam_x = self.cam_x.clamp(center - margin, center + margin);
+    }
+
+    // Keep the floor near the bottom as taller windows reveal more sky.
+    fn camera_y(&self) -> f32 {
+        self.view.y * 0.72
+    }
+
     fn screen_to_world(&self, screen: Vec2) -> Vec2 {
         let center = vec2(W, H) * 0.5;
         center + (screen - center) / (1.0 + self.punch)
-            + vec2(self.cam_x, 0.0) - self.view_shift
+            + vec2(self.cam_x, self.camera_y()) - self.view_shift
     }
 
     fn aim(&self) -> (Vec2, Vec2) {
@@ -1032,7 +1126,9 @@ impl Game {
         self.punch *= (1.0 - 11.0 * real_dt).max(0.0);
         match self.state {
             State::Title => {
-                if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) || is_mouse_button_pressed(MouseButton::Left) {
+                if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space)
+                    || (is_mouse_button_pressed(MouseButton::Left) && over_game(mouse_v()))
+                {
                     self.reset();
                 }
             }
@@ -1070,7 +1166,7 @@ impl Game {
                 } else if is_key_pressed(KeyCode::Tab) {
                     self.cycle_weapon();
                 }
-                if is_mouse_button_pressed(MouseButton::Left)
+                if (is_mouse_button_pressed(MouseButton::Left) && over_game(mouse_v()))
                     || is_key_pressed(KeyCode::J)
                     || is_key_pressed(KeyCode::Z)
                 {
@@ -1188,9 +1284,10 @@ impl Game {
             self.combo = 0;
         }
         // camera
-        let lead = (mouse_v().x - W / 2.0) * 0.25;
-        let target = (self.p.pos.x - W / 2.0 + lead).clamp(0.0, ARENA - W);
+        let lead = (mouse_v().x.clamp(self.view.x, self.view.right()) - W / 2.0) * 0.25;
+        let target = self.p.pos.x - W / 2.0 + lead;
         self.cam_x += (target - self.cam_x) * (1.0 - (-9.0 * dt).exp());
+        self.clamp_camera();
 
         // wave clear
         if self.to_spawn == 0 && self.enemies.is_empty() && self.state == State::Play {
@@ -1204,8 +1301,10 @@ impl Game {
         let dirx = (right as i32 - left as i32) as f32;
         let jump = is_key_pressed(KeyCode::W) || is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::Space);
         let down = is_key_down(KeyCode::S) || is_key_down(KeyCode::Down);
-        let held = is_mouse_button_down(MouseButton::Left) || is_key_down(KeyCode::J) || is_key_down(KeyCode::Z);
-        let dash = is_mouse_button_pressed(MouseButton::Right)
+        let inside = over_game(mouse_v());
+        let held = (inside && is_mouse_button_down(MouseButton::Left))
+            || is_key_down(KeyCode::J) || is_key_down(KeyCode::Z);
+        let dash = (inside && is_mouse_button_pressed(MouseButton::Right))
             || is_key_pressed(KeyCode::LeftShift)
             || is_key_pressed(KeyCode::RightShift)
             || is_key_pressed(KeyCode::K)
@@ -1362,26 +1461,26 @@ impl Game {
 
     // ---------- drawing ----------
 
-    fn draw(&self) {
-        let cam = |z: f32| Camera2D {
-            target: vec2(W / 2.0, H / 2.0),
-            zoom: vec2(2.0 / W, 2.0 / H) * z,
-            ..Default::default()
-        };
-        set_camera(&cam(1.0 + self.punch));
+    fn draw(&self, cursor: Option<Vec2>) {
+        let view = self.view;
+        let mut world = view;
+        world.y += self.camera_y();
+        let mut camera = screen_camera(world);
+        camera.zoom *= 1.0 + self.punch;
+        set_camera(&camera);
         clear_background(col(8, 6, 14));
         let sh = self.view_shift;
         let cx = self.cam_x - sh.x;
         let off = |p: Vec2| vec2(p.x - cx, p.y + sh.y);
 
-        art::draw_backdrop(self.cam_x, self.time);
+        art::draw_backdrop(self.cam_x, self.time, world);
         // floor
         let fy = FLOOR + sh.y;
-        draw_rectangle(-cx - 50.0, fy, ARENA + 100.0, H - FLOOR + 50.0, col(26, 18, 36));
+        draw_rectangle(world.x, fy, world.w, world.bottom() - FLOOR + 50.0, col(26, 18, 36));
         draw_rectangle(-cx, fy, ARENA, 3.0, col(130, 70, 190));
-        draw_rectangle(-cx - 10.0, 0.0, 10.0, H, col(60, 20, 90));
-        draw_rectangle(ARENA - cx, 0.0, 10.0, H, col(60, 20, 90));
-        art::draw_floor_glow(sh.y);
+        draw_rectangle(-cx - 10.0, world.y, 10.0, world.h, col(60, 20, 90));
+        draw_rectangle(ARENA - cx, world.y, 10.0, world.h, col(60, 20, 90));
+        art::draw_floor_glow(sh.y, world);
         for &(px, py, pw) in PLATS.iter() {
             let p = off(vec2(px, py));
             draw_rectangle(p.x, p.y, pw, PLAT_H, col(50, 34, 74));
@@ -1390,7 +1489,7 @@ impl Game {
         // stains
         for s in self.stains.iter() {
             let r = s.rect;
-            if r.x + r.w - cx < 0.0 || r.x - cx > W {
+            if r.x + r.w - cx < world.x || r.x - cx > world.right() {
                 continue;
             }
             draw_rectangle(r.x - cx, r.y + sh.y, r.w, r.h, s.color);
@@ -1553,9 +1652,9 @@ impl Game {
             let d = label_size(&p.text, p.size);
             label_text(&p.text, q.x - d.width / 2.0, q.y, p.size, c);
         }
-        set_camera(&cam(1.0));
+        set_camera(&screen_camera(view));
         if self.flash.a > 0.0 {
-            draw_rectangle(0.0, 0.0, W, H, self.flash);
+            draw_rectangle(view.x, view.y, view.w, view.h, self.flash);
         }
         for sp in self.splats.iter() {
             let a = (sp.life / 1.0).clamp(0.0, 1.0) * 0.55;
@@ -1568,18 +1667,22 @@ impl Game {
             }
         }
         if self.slow_t > 0.0 {
-            draw_rectangle_lines(0.0, 0.0, W, H, 10.0, Color::new(1.0, 0.85, 0.4, 0.25));
+            draw_rectangle_lines(view.x, view.y, view.w, view.h, 10.0, Color::new(1.0, 0.85, 0.4, 0.25));
         }
         if self.frenzy() && self.state == State::Play {
             let a = 0.25 + 0.15 * (self.time * 12.0).sin();
-            draw_rectangle_lines(0.0, 0.0, W, H, 16.0, Color::new(1.0, 0.1, 0.0, a));
+            draw_rectangle_lines(view.x, view.y, view.w, view.h, 16.0, Color::new(1.0, 0.1, 0.0, a));
         }
-        art::draw_vignette();
+        art::draw_vignette(view);
         if self.state != State::Upgrade {
+            set_camera(&screen_camera(Rect::new(0.0, 0.0, view.w, view.h)));
             self.draw_hud();
+            set_camera(&screen_camera(view));
         }
         self.draw_overlay();
-        let m = mouse_v();
+        let Some(m) = cursor else {
+            return;
+        };
         if self.state != State::Play || self.paused {
             // A fine pointer keeps shop prices and controls visible.
             draw_circle(m.x, m.y, 5.0, BLACK);
@@ -1699,11 +1802,11 @@ impl Game {
             let s = format!("{} COMBO  x{}", self.combo, self.mult());
             let d = label_size(&s, 36.0);
             let c = if self.frenzy() { col(255, 80, 40) } else { col(255, 220, 100) };
-            label_text(&s, W - d.width - 24.0, 50.0, 36.0, c);
-            draw_rectangle(W - 224.0, 60.0, 200.0, 6.0, col(40, 30, 10));
-            draw_rectangle(W - 224.0, 60.0, 200.0 * (self.combo_t / 3.0).clamp(0.0, 1.0), 6.0, c);
+            label_text(&s, self.view.w - d.width - 24.0, 50.0, 36.0, c);
+            draw_rectangle(self.view.w - 224.0, 60.0, 200.0, 6.0, col(40, 30, 10));
+            draw_rectangle(self.view.w - 224.0, 60.0, 200.0 * (self.combo_t / 3.0).clamp(0.0, 1.0), 6.0, c);
             if self.frenzy() {
-                label_text("FRENZY", W - 130.0, 90.0, 28.0, col(255, 80, 40));
+                label_text("FRENZY", self.view.w - 130.0, 90.0, 28.0, col(255, 80, 40));
             }
         }
         // void burst meter
@@ -1715,9 +1818,9 @@ impl Game {
         // boss bar
         if let Some(b) = self.enemies.iter().find(|e| e.kind.is_boss() && !e.dead) {
             let bw = 560.0;
-            let bx = (W - bw) / 2.0;
+            let bx = (self.view.w - bw) / 2.0;
             let (bc, _) = b.kind.color();
-            center_text(b.kind.name(), 76.0, 24.0, WHITE);
+            label_text(b.kind.name(), (self.view.w - label_size(b.kind.name(), 24.0).width) / 2.0, 76.0, 24.0, WHITE);
             draw_rectangle(bx, 84.0, bw, 16.0, col(30, 10, 10));
             let k = (b.hp / b.max_hp).clamp(0.0, 1.0);
             let fc = if b.phase > 0 && ((self.time * 8.0) as i32 % 2 == 0) { WHITE } else { bc };
@@ -1729,9 +1832,10 @@ impl Game {
     }
 
     fn draw_overlay(&self) {
+        let view = self.view;
         match self.state {
             State::Title => {
-                draw_rectangle(0.0, 0.0, W, H, Color::new(0.0, 0.0, 0.0, 0.6));
+                draw_rectangle(view.x, view.y, view.w, view.h, Color::new(0.0, 0.0, 0.0, 0.6));
                 center_text("VOID DASH", 250.0, 120.0, col(230, 40, 60));
                 center_text("Press ENTER / SPACE / CLICK to start", 330.0, 30.0, WHITE);
                 center_text("A/D move   W/Space jump (x2)   S drop through", 410.0, 24.0, col(200, 200, 220));
@@ -1742,14 +1846,14 @@ impl Game {
             }
             State::Upgrade => self.draw_shop(),
             State::GameOver => {
-                draw_rectangle(0.0, 0.0, W, H, Color::new(0.2, 0.0, 0.0, 0.55));
+                draw_rectangle(view.x, view.y, view.w, view.h, Color::new(0.2, 0.0, 0.0, 0.55));
                 center_text("YOU DIED", 280.0, 110.0, col(230, 40, 60));
                 center_text(&format!("Score {}   Wave {}   Best combo {}", self.score, self.wave, self.best_combo), 350.0, 34.0, WHITE);
                 center_text("Press R or ENTER to retry", 410.0, 30.0, col(255, 220, 100));
             }
             State::Play => {
                 if self.paused {
-                    draw_rectangle(0.0, 0.0, W, H, Color::new(0.0, 0.0, 0.0, 0.55));
+                    draw_rectangle(view.x, view.y, view.w, view.h, Color::new(0.0, 0.0, 0.0, 0.55));
                     center_text("PAUSED", 265.0, 84.0, WHITE);
                     let options = [
                         ("[P / ESC]   RESUME", Weapon::Blade.color()),
@@ -1789,7 +1893,7 @@ fn window_conf() -> Conf {
         window_title: "Void Dash".to_owned(),
         window_width: W as i32,
         window_height: H as i32,
-        window_resizable: false,
+        window_resizable: true,
         high_dpi: true,
         ..Default::default()
     }
@@ -1805,14 +1909,21 @@ async fn main() {
     for size in FONT_SIZES {
         measure_text(&glyphs, None, size, 1.0);
     }
-    show_mouse(false);
+    let mut cursor_hidden = false;
     loop {
+        game.resize(current_view());
+        let cursor = game_cursor();
+        if cursor.is_some() != cursor_hidden {
+            cursor_hidden = cursor.is_some();
+            show_mouse(!cursor_hidden);
+        }
         let dt = get_frame_time();
         game.update(dt);
         if game.quit {
             break;
         }
-        game.draw();
+        game.draw(cursor);
         next_frame().await;
     }
+    show_mouse(true);
 }

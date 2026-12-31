@@ -173,25 +173,26 @@ pub fn draw_bat(center: Vec2, t: f32, folded: bool, face: f32, c: Color, glow: C
     draw_circle(head.x + face * 2.0, head.y - 1.0, 1.6, Color::new(1.0, 0.9, 0.2, 1.0));
 }
 
-pub fn draw_backdrop(cam_x: f32, time: f32) {
+pub fn draw_backdrop(cam_x: f32, time: f32, view: Rect) {
     // sky gradient
+    let sky = FLOOR - view.y;
     let bands = 32;
     for i in 0..bands {
         let k = i as f32 / bands as f32;
         let col = Color::new(0.03 + 0.20 * k * k, 0.01 + 0.03 * k, 0.09 + 0.16 * k, 1.0);
-        draw_rectangle(0.0, k * FLOOR, W, FLOOR / bands as f32 + 1.0, col);
+        draw_rectangle(view.x, view.y + k * sky, view.w, sky / bands as f32 + 1.0, col);
     }
     // the void: a dark sun with rings
-    let vx = W * 0.72 - cam_x * 0.04;
-    draw_circle(vx, 230.0, 130.0, Color::new(0.02, 0.0, 0.05, 1.0));
+    let vx = view.x + view.w * 0.72 - cam_x * 0.04;
+    draw_circle(vx, 230.0 + view.y * 0.5, 130.0, Color::new(0.02, 0.0, 0.05, 1.0));
     for i in 0..4 {
         let r = 130.0 + i as f32 * 16.0 + (time * 0.8 + i as f32).sin() * 3.0;
-        draw_circle_lines(vx, 230.0, r, 2.0, Color::new(0.7, 0.2, 0.9, 0.35 - i as f32 * 0.07));
+        draw_circle_lines(vx, 230.0 + view.y * 0.5, r, 2.0, Color::new(0.7, 0.2, 0.9, 0.35 - i as f32 * 0.07));
     }
     // stars
-    for i in 0..70 {
-        let x = ((i as f32 * 97.0) - cam_x * 0.08).rem_euclid(W);
-        let y = (i as f32 * 53.0) % 420.0 + 12.0;
+    for i in 0..(70.0 * view.w * sky / (W * FLOOR)) as i32 {
+        let x = ((i as f32 * 97.0) - cam_x * 0.08).rem_euclid(view.w) + view.x;
+        let y = (i as f32 * 53.0) % (sky - 200.0) + view.y + 12.0;
         let tw = 0.35 + 0.35 * (time * 2.0 + i as f32).sin();
         draw_rectangle(x, y, 2.0, 2.0, Color::new(0.85, 0.8, 1.0, tw));
     }
@@ -200,30 +201,30 @@ pub fn draw_backdrop(cam_x: f32, time: f32) {
         (0.25f32, 110.0f32, 34.0f32, Color::new(0.07, 0.03, 0.14, 1.0)),
         (0.5, 80.0, 26.0, Color::new(0.10, 0.04, 0.18, 1.0)),
     ] {
-        let off = cam_x * speed;
+        let off = cam_x * speed + view.x;
         let k0 = (off / step).floor() as i32;
         let sub = off - k0 as f32 * step;
-        for i in -1..(W / step) as i32 + 3 {
+        for i in -1..(view.w / step) as i32 + 3 {
             let k = k0 + i;
             let h = 50.0 + ((k * 7919).rem_euclid(5)) as f32 * hmul;
-            let x = i as f32 * step - sub;
+            let x = view.x + i as f32 * step - sub;
             let lean = ((k * 31).rem_euclid(3)) as f32 * 14.0 - 14.0;
             draw_triangle(vec2(x, FLOOR), vec2(x + step, FLOOR), vec2(x + step * 0.5 + lean, FLOOR - h), color);
         }
     }
 }
 
-pub fn draw_floor_glow(shy: f32) {
+pub fn draw_floor_glow(shy: f32, view: Rect) {
     for i in 0..10 {
-        draw_rectangle(0.0, FLOOR + shy - i as f32 * 5.0 - 5.0, W, 5.0, Color::new(0.6, 0.2, 0.9, 0.1 * (10 - i) as f32 / 10.0));
+        draw_rectangle(view.x, FLOOR + shy - i as f32 * 5.0 - 5.0, view.w, 5.0, Color::new(0.6, 0.2, 0.9, 0.1 * (10 - i) as f32 / 10.0));
     }
 }
 
-pub fn draw_vignette() {
+pub fn draw_vignette(view: Rect) {
     for i in 0..12 {
         let a = 0.5 * (1.0 - i as f32 / 12.0).powi(2);
         let t = i as f32 * 14.0;
-        draw_rectangle(t, 0.0, 14.0, 720.0, Color::new(0.0, 0.0, 0.0, a));
-        draw_rectangle(W - t - 14.0, 0.0, 14.0, 720.0, Color::new(0.0, 0.0, 0.0, a));
+        draw_rectangle(view.x + t, view.y, 14.0, view.h, Color::new(0.0, 0.0, 0.0, a));
+        draw_rectangle(view.right() - t - 14.0, view.y, 14.0, view.h, Color::new(0.0, 0.0, 0.0, a));
     }
 }

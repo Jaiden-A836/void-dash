@@ -233,9 +233,11 @@ impl Game {
             }
         }
         let kind = kinds[rand::gen_range(0, kinds.len())];
-        let mut x = if rand::gen_range(0, 2) == 0 { self.cam_x - 60.0 } else { self.cam_x + W + 60.0 };
+        let left = self.cam_x + self.view.x - 60.0;
+        let right = self.cam_x + self.view.right() + 60.0;
+        let mut x = if rand::gen_range(0, 2) == 0 { left } else { right };
         if x < 30.0 || x > ARENA - 30.0 {
-            x = if x < 30.0 { self.cam_x + W + 60.0 } else { self.cam_x - 60.0 };
+            x = if x < 30.0 { right } else { left };
         }
         let x = x.clamp(30.0, ARENA - 30.0);
         let mut enemy = make_enemy(kind, x, self.wave);

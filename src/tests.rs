@@ -3,6 +3,39 @@
 use super::*;
 
 #[test]
+fn resizing_keeps_the_camera_and_click_targets_aligned() {
+    assert_eq!(game_viewport(1280, 720, 1.0), Rect::new(0.0, 0.0, W, H));
+    for size in [(1280, 540, 1.0), (960, 711, 1.0), (2560, 1386, 1.0)] {
+        let (width, height, dpi) = size;
+        let view = game_viewport(width, height, dpi);
+        let pixels = vec2(width as f32, height as f32);
+        assert!(to_game(Vec2::ZERO, size).distance(view.point()) < 0.001);
+        assert!(to_game(pixels, size).distance(view.point() + view.size()) < 0.001);
+        assert!(view.contains(to_game(pixels - Vec2::ONE, size)));
+        assert!(!view.contains(to_game(-Vec2::ONE, size)));
+        assert!(!view.contains(to_game(pixels + Vec2::ONE, size)));
+        let resume = pixels * 0.5 - vec2(0.0, 23.0 * pixels.y / view.h);
+        assert!(pause_rect(0).contains(to_game(resume, size)));
+    }
+}
+
+#[test]
+fn large_windows_taper_zoom_independently_of_pixel_density() {
+    assert_eq!(game_viewport(2560, 1440, 2.0), Rect::new(0.0, 0.0, W, H));
+    for dpi in [1.0, 2.0] {
+        let width = (1920.0 * dpi) as i32;
+        let height = (1080.0 * dpi) as i32;
+        let view = game_viewport(width, height, dpi);
+        let scale = width as f32 / view.w / dpi;
+        assert!((W * scale - 1568.0).abs() <= 1.0);
+        assert!((H * scale - 882.0).abs() <= 1.0);
+        assert!(view.center().distance(vec2(W, H) * 0.5) < 0.001);
+        let cursor = to_game(vec2(960.0, 595.0) * dpi, (width, height, dpi));
+        assert!(pause_rect(1).contains(cursor));
+    }
+}
+
+#[test]
 fn falling_onto_a_platform_stops_the_descent() {
     let (x, y, width) = PLATS[0];
     let mut pos = vec2(x + width / 2.0, y + 5.0);
@@ -344,12 +377,17 @@ fn buffered_tap_fires_once_when_the_cooldown_ends() {
 #[test]
 fn aim_undoes_camera_zoom_scroll_and_shake() {
     let mut game = Game::new(Audio::default());
+    game.resize(game_viewport(1920, 1080, 1.0));
     game.cam_x = 420.0;
     game.punch = 0.1;
     game.view_shift = vec2(-11.0, 8.0);
     let target = vec2(925.0, 545.0);
     let center = vec2(W, H) * 0.5;
-    let screen = center + (target - vec2(game.cam_x, 0.0) + game.view_shift - center) * 1.1;
+    let mut camera = screen_camera(game.view);
+    camera.target.y += game.camera_y();
+    camera.zoom *= 1.1;
+    let local = target - vec2(game.cam_x, 0.0) + game.view_shift;
+    let screen = center + (local - camera.target) * camera.zoom * game.view.size() * 0.5;
     assert!(game.screen_to_world(screen).distance(target) < 0.001);
 }
 
